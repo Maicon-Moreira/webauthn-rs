@@ -685,8 +685,7 @@ impl<T: Token, U: UiCallback> AuthenticatorBackendHashedClientData
                 authenticator_data,
                 client_data_json: Vec::default(),
                 signature,
-                // TODO
-                user_handle: None,
+                user_handle: ret.user_id,
             },
             // TODO
             extensions: AuthenticationExtensionsClientOutputs::default(),
