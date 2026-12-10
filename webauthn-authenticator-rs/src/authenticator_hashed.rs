@@ -14,7 +14,8 @@ use webauthn_rs_proto::{
 
 #[cfg(any(all(doc, not(doctest)), feature = "ctap2"))]
 use crate::ctap2::commands::{
-    GetAssertionRequest, GetAssertionResponse, MakeCredentialRequest, MakeCredentialResponse,
+    AssertionWithUser, GetAssertionRequest, GetAssertionResponse, MakeCredentialRequest,
+    MakeCredentialResponse,
 };
 #[cfg(any(all(doc, not(doctest)), feature = "ctap2", feature = "win10"))]
 use crate::util::{creation_to_clientdata, get_to_clientdata};
@@ -192,21 +193,89 @@ pub fn perform_auth_with_request(
     };
 
     let cred = backend.perform_auth(request.client_data_hash, options, timeout_ms)?;
-    let resp = GetAssertionResponse {
-        credential: Some(PublicKeyCredentialDescriptor {
-            type_: cred.type_,
-            id: cred.raw_id,
-            transports: None,
-        }),
-        auth_data: Some(cred.response.authenticator_data),
-        signature: Some(cred.response.signature),
-        user_id: cred.response.user_handle,
-        number_of_credentials: None,
-        user_selected: None,
-        large_blob_key: None,
+    let resp = AssertionWithUser {
+        response: GetAssertionResponse {
+            credential: Some(PublicKeyCredentialDescriptor {
+                type_: cred.type_,
+                id: cred.raw_id,
+                transports: None,
+            }),
+            auth_data: Some(cred.response.authenticator_data),
+            signature: Some(cred.response.signature),
+            number_of_credentials: None,
+            user_selected: None,
+            large_blob_key: None,
+        },
+        user_handle: cred.response.user_handle,
     };
 
     // Write value with u32 keys
     let resp: BTreeMap<u32, Value> = resp.into();
     to_vec_packed(&resp).map_err(|_| WebauthnCError::Cbor)
+}
+
+#[cfg(all(test, feature = "ctap2"))]
+mod tests {
+    use super::*;
+    use webauthn_rs_proto::AuthenticatorAssertionResponseRaw;
+
+    struct AssertionBackend(Option<Vec<u8>>);
+
+    impl AuthenticatorBackendHashedClientData for AssertionBackend {
+        fn perform_register(
+            &mut self,
+            _: Vec<u8>,
+            _: PublicKeyCredentialCreationOptions,
+            _: u32,
+        ) -> Result<RegisterPublicKeyCredential, WebauthnCError> {
+            Err(WebauthnCError::NotSupported)
+        }
+
+        fn perform_auth(
+            &mut self,
+            _: Vec<u8>,
+            _: PublicKeyCredentialRequestOptions,
+            _: u32,
+        ) -> Result<PublicKeyCredential, WebauthnCError> {
+            Ok(PublicKeyCredential {
+                id: "EQ".to_owned(),
+                raw_id: vec![0x11],
+                response: AuthenticatorAssertionResponseRaw {
+                    authenticator_data: vec![0x22],
+                    client_data_json: Vec::new(),
+                    signature: vec![0x33],
+                    user_handle: self.0.take(),
+                },
+                extensions: Default::default(),
+                type_: "public-key".to_owned(),
+            })
+        }
+    }
+
+    #[test]
+    fn encodes_optional_assertion_user_handle() {
+        for user_handle in [None, Some(vec![0x00, 0xff, 0x80])] {
+            let expected = user_handle.as_ref().map(|id| {
+                Value::Map(BTreeMap::from([(
+                    Value::Text("id".to_owned()),
+                    Value::Bytes(id.clone()),
+                )]))
+            });
+            let response = perform_auth_with_request(
+                &mut AssertionBackend(user_handle),
+                GetAssertionRequest {
+                    rp_id: "example.com".to_owned(),
+                    client_data_hash: vec![0; 32],
+                    allow_list: Vec::new(),
+                    options: None,
+                    pin_uv_auth_param: None,
+                    pin_uv_auth_proto: None,
+                },
+                1000,
+            )
+            .unwrap();
+            let fields: BTreeMap<u32, Value> = serde_cbor_2::from_slice(&response).unwrap();
+            assert_eq!(fields.get(&0x04), expected.as_ref());
+        }
+    }
 }

@@ -663,8 +663,12 @@ impl<T: Token, U: UiCallback> AuthenticatorBackendHashedClientData
         };
 
         trace!(?ga);
-        let ret = block_on(self.token.transmit(ga, self.ui_callback))?;
-        trace!(?ret);
+        let assertion = block_on(
+            self.token
+                .transmit(GetAssertionWithUser(ga), self.ui_callback),
+        )?;
+        trace!(?assertion);
+        let ret = assertion.response;
 
         let raw_id = ret
             .credential
@@ -685,7 +689,8 @@ impl<T: Token, U: UiCallback> AuthenticatorBackendHashedClientData
                 authenticator_data,
                 client_data_json: Vec::default(),
                 signature,
-                user_handle: ret.user_id,
+                // TODO
+                user_handle: assertion.user_handle,
             },
             // TODO
             extensions: AuthenticationExtensionsClientOutputs::default(),
@@ -696,5 +701,104 @@ impl<T: Token, U: UiCallback> AuthenticatorBackendHashedClientData
 
 #[cfg(test)]
 mod tests {
-    // TODO
+    use super::*;
+    use crate::{
+        types::{CableRequestType, CableState, EnrollSampleStatus},
+        AuthenticatorBackend,
+    };
+    use url::Url;
+    use webauthn_rs_proto::{AuthenticatorTransport, PublicKeyCredentialRequestOptions};
+
+    #[derive(Debug)]
+    struct AssertionToken(Vec<u8>);
+
+    #[async_trait::async_trait]
+    impl Token for AssertionToken {
+        type Id = ();
+
+        fn get_transport(&self) -> AuthenticatorTransport {
+            AuthenticatorTransport::Hybrid
+        }
+
+        async fn transmit_raw<U: UiCallback>(
+            &mut self,
+            cbor: &[u8],
+            _ui: &U,
+        ) -> Result<Vec<u8>, WebauthnCError> {
+            assert_eq!(cbor.first(), Some(&GetAssertionRequest::CMD));
+            Ok(std::mem::take(&mut self.0))
+        }
+
+        async fn cancel(&mut self) -> Result<(), WebauthnCError> {
+            Ok(())
+        }
+
+        async fn init(&mut self) -> Result<(), WebauthnCError> {
+            Ok(())
+        }
+
+        async fn close(&mut self) -> Result<(), WebauthnCError> {
+            Ok(())
+        }
+    }
+
+    #[derive(Debug)]
+    struct NoUi;
+
+    impl UiCallback for NoUi {
+        fn request_pin(&self) -> Option<String> {
+            None
+        }
+
+        fn request_touch(&self) {}
+
+        fn processing(&self) {}
+
+        fn fingerprint_enrollment_feedback(&self, _: u32, _: Option<EnrollSampleStatus>) {}
+
+        fn cable_qr_code(&self, _: CableRequestType, _: String) {}
+
+        fn dismiss_qr_code(&self) {}
+
+        fn cable_status_update(&self, _: CableState) {}
+    }
+
+    #[test]
+    fn preserves_optional_assertion_user_handle() {
+        // CBOR keys 1 (credential), 2 (authenticator data), and 3 (signature).
+        let assertion = b"\x01\xa2\x62id\x41\x11\x64type\x6apublic-key\x02\x41\x22\x03\x41\x33";
+        // Key 4 (user) has an opaque byte-string id and a display field.
+        let user = b"\x04\xa2\x62id\x43\x00\xff\x80\x64name\x67account";
+        for (fields, extra, expected) in [
+            (0xa3, &[][..], None),
+            (0xa4, &user[..], Some(&[0x00, 0xff, 0x80][..])),
+        ] {
+            let raw = [&[fields][..], assertion, extra].concat();
+            let mut ctap = Ctap20Authenticator::new_with_info(
+                GetInfoResponse {
+                    options: Some(BTreeMap::from([("uv".to_owned(), true)])),
+                    ..GetInfoResponse::default()
+                },
+                AssertionToken(raw),
+                &NoUi,
+            );
+            let credential = AuthenticatorBackend::perform_auth(
+                &mut ctap,
+                Url::parse("https://example.com").unwrap(),
+                PublicKeyCredentialRequestOptions {
+                    challenge: vec![0; 32],
+                    timeout: None,
+                    rp_id: "example.com".to_owned(),
+                    allow_credentials: Vec::new(),
+                    hints: None,
+                    user_verification: UserVerificationPolicy::Preferred,
+                    extensions: None,
+                },
+                1000,
+            )
+            .unwrap();
+            assert_eq!(credential.raw_id.as_slice(), &[0x11]);
+            assert_eq!(credential.response.user_handle.as_deref(), expected);
+        }
+    }
 }

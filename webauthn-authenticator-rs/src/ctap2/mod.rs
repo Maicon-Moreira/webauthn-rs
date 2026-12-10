@@ -39,7 +39,9 @@
 //!
 //! Many CTAP2 features are unsupported:
 //!
-//! * creating and using [discoverable credentials]
+//! * creating and using [discoverable credentials] in general. Authentication
+//!   preserves the user handle when the authenticator returns one with the
+//!   selected assertion. It does not fetch or choose between multiple assertions.
 //!
 //! * [large blobs] (`authenticatorLargeBlobs`)
 //!
