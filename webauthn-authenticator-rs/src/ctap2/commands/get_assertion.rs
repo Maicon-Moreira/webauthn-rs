@@ -276,7 +276,27 @@ crate::deserialize_cbor!(GetAssertionResponse);
 
 #[cfg(test)]
 mod tests {
-    // TODO
+    use super::*;
+
+    #[test]
+    fn assertion_guard_validates_wire_user_handle() {
+        for (id, valid) in [
+            (Value::Bytes(vec![]), false),
+            (Value::Bytes(vec![0x45; 1]), true),
+            (Value::Bytes(vec![0x45; 64]), true),
+            (Value::Bytes(vec![0x45; 65]), false),
+            (Value::Text("not a byte string".to_owned()), false),
+        ] {
+            let user = Value::Map(BTreeMap::from([(Value::Text("id".to_owned()), id.clone())]));
+            let result =
+                <AssertionWithUser as TryFrom<_>>::try_from(BTreeMap::from([(0x04, user)]));
+            if valid {
+                assert_eq!(result.unwrap().user_handle.map(Value::Bytes), Some(id));
+            } else {
+                assert!(result.is_err(), "accepted a malformed user handle");
+            }
+        }
+    }
 }
 
 // Keep the optional user entity on the wire without changing the public response type.
@@ -292,19 +312,22 @@ impl fmt::Debug for AssertionWithUser {
     }
 }
 
+pub(crate) fn valid_assertion_user_handle(id: &[u8]) -> bool {
+    (1..=64).contains(&id.len())
+}
+
 impl TryFrom<BTreeMap<u32, Value>> for AssertionWithUser {
     type Error = &'static str;
 
     fn try_from(mut raw: BTreeMap<u32, Value>) -> Result<Self, Self::Error> {
-        let user_handle = raw.remove(&0x04).and_then(|user| {
-            let Value::Map(mut fields) = user else {
-                return None;
-            };
-            match fields.remove(&Value::Text("id".to_owned())) {
-                Some(Value::Bytes(id)) => Some(id),
-                _ => None,
-            }
-        });
+        let user_handle = match raw.remove(&0x04) {
+            None => None,
+            Some(Value::Map(mut fields)) => match fields.remove(&Value::Text("id".to_owned())) {
+                Some(Value::Bytes(id)) if valid_assertion_user_handle(&id) => Some(id),
+                _ => return Err("Assertion user ID must be a byte string of 1 to 64 bytes"),
+            },
+            Some(_) => return Err("Assertion user entity must be a CBOR map"),
+        };
         Ok(Self {
             response: raw.try_into()?,
             user_handle,

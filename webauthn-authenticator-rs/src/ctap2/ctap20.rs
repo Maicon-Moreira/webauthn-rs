@@ -669,6 +669,10 @@ impl<T: Token, U: UiCallback> AuthenticatorBackendHashedClientData
         )?;
         trace!(?assertion);
         let ret = assertion.response;
+        if ret.number_of_credentials.is_some_and(|count| count > 1) {
+            warn!("Multiple assertion credentials returned; account selection is not supported");
+            return Err(WebauthnCError::NotSupported);
+        }
 
         let raw_id = ret
             .credential
@@ -689,7 +693,6 @@ impl<T: Token, U: UiCallback> AuthenticatorBackendHashedClientData
                 authenticator_data,
                 client_data_json: Vec::default(),
                 signature,
-                // TODO
                 user_handle: assertion.user_handle,
             },
             // TODO
@@ -774,31 +777,48 @@ mod tests {
             (0xa4, &user[..], Some(&[0x00, 0xff, 0x80][..])),
         ] {
             let raw = [&[fields][..], assertion, extra].concat();
-            let mut ctap = Ctap20Authenticator::new_with_info(
-                GetInfoResponse {
-                    options: Some(BTreeMap::from([("uv".to_owned(), true)])),
-                    ..GetInfoResponse::default()
-                },
-                AssertionToken(raw),
-                &NoUi,
-            );
-            let credential = AuthenticatorBackend::perform_auth(
-                &mut ctap,
-                Url::parse("https://example.com").unwrap(),
-                PublicKeyCredentialRequestOptions {
-                    challenge: vec![0; 32],
-                    timeout: None,
-                    rp_id: "example.com".to_owned(),
-                    allow_credentials: Vec::new(),
-                    hints: None,
-                    user_verification: UserVerificationPolicy::Preferred,
-                    extensions: None,
-                },
-                1000,
-            )
-            .unwrap();
+            let credential = authenticate(raw).unwrap();
             assert_eq!(credential.raw_id.as_slice(), &[0x11]);
             assert_eq!(credential.response.user_handle.as_deref(), expected);
         }
+    }
+    fn authenticate(raw: Vec<u8>) -> Result<PublicKeyCredential, WebauthnCError> {
+        let mut ctap = Ctap20Authenticator::new_with_info(
+            GetInfoResponse {
+                options: Some(BTreeMap::from([("uv".to_owned(), true)])),
+                ..GetInfoResponse::default()
+            },
+            AssertionToken(raw),
+            &NoUi,
+        );
+        AuthenticatorBackend::perform_auth(
+            &mut ctap,
+            Url::parse("https://example.com").unwrap(),
+            PublicKeyCredentialRequestOptions {
+                challenge: vec![0; 32],
+                timeout: None,
+                rp_id: "example.com".to_owned(),
+                allow_credentials: Vec::new(),
+                hints: None,
+                user_verification: UserVerificationPolicy::Preferred,
+                extensions: None,
+            },
+            1000,
+        )
+    }
+
+    #[test]
+    fn assertion_guard_rejects_multiple_credentials() {
+        let fields = b"\xa5\x01\xa2\x62id\x41\x11\x64type\x6apublic-key\x02\x41\x22\x03\x41\x33\x04\xa1\x62id\x41\x44\x05";
+        let raw = [fields.as_slice(), &[2]].concat();
+        assert!(matches!(
+            authenticate(raw),
+            Err(WebauthnCError::NotSupported)
+        ));
+        let raw = [fields.as_slice(), &[1]].concat();
+        assert_eq!(
+            authenticate(raw).unwrap().response.user_handle.as_deref(),
+            Some(&[0x44][..])
+        );
     }
 }

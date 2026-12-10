@@ -642,7 +642,11 @@ where
                     perform_auth_with_request(backend, ga, timeout_ms)
                 }
                 (c, v) => {
-                    error!("Unhandled command {:02x?} for {:?}", v, c);
+                    error!(
+                        "Unhandled command {:?} for {:?}",
+                        std::mem::discriminant(&v),
+                        c
+                    );
                     Err(WebauthnCError::NotSupported)
                 }
             },
@@ -652,7 +656,7 @@ where
             }
 
             _ => {
-                error!("unhandled command: {:?}", msg);
+                error!("unhandled message type: {:?}", msg.message_type);
                 Err(WebauthnCError::NotSupported)
             }
         };

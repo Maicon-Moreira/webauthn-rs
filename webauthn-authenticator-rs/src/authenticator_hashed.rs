@@ -14,8 +14,8 @@ use webauthn_rs_proto::{
 
 #[cfg(any(all(doc, not(doctest)), feature = "ctap2"))]
 use crate::ctap2::commands::{
-    AssertionWithUser, GetAssertionRequest, GetAssertionResponse, MakeCredentialRequest,
-    MakeCredentialResponse,
+    valid_assertion_user_handle, AssertionWithUser, GetAssertionRequest, GetAssertionResponse,
+    MakeCredentialRequest, MakeCredentialResponse,
 };
 #[cfg(any(all(doc, not(doctest)), feature = "ctap2", feature = "win10"))]
 use crate::util::{creation_to_clientdata, get_to_clientdata};
@@ -130,7 +130,9 @@ impl<T: AuthenticatorBackendHashedClientData> AuthenticatorBackend for T {
 /// Returns a [MakeCredentialResponse] as `Vec<u8>` on success. The message may
 /// not be identical to what the authenticator actually returned, as it is
 /// subject to deserialisation and conversion to and from another structure used
-/// by [AuthenticatorBackend].
+/// by [AuthenticatorBackend]. A user handle, if present, is encoded as the CTAP
+/// user entity's `id`. A handle outside the range of 1–64 bytes returns
+/// [WebauthnCError::InvalidAssertion].
 pub fn perform_register_with_request(
     backend: &mut impl AuthenticatorBackendHashedClientData,
     request: MakeCredentialRequest,
@@ -193,6 +195,14 @@ pub fn perform_auth_with_request(
     };
 
     let cred = backend.perform_auth(request.client_data_hash, options, timeout_ms)?;
+    if cred
+        .response
+        .user_handle
+        .as_deref()
+        .is_some_and(|id| !valid_assertion_user_handle(id))
+    {
+        return Err(WebauthnCError::InvalidAssertion);
+    }
     let resp = AssertionWithUser {
         response: GetAssertionResponse {
             credential: Some(PublicKeyCredentialDescriptor {
@@ -261,21 +271,36 @@ mod tests {
                     Value::Bytes(id.clone()),
                 )]))
             });
-            let response = perform_auth_with_request(
-                &mut AssertionBackend(user_handle),
-                GetAssertionRequest {
-                    rp_id: "example.com".to_owned(),
-                    client_data_hash: vec![0; 32],
-                    allow_list: Vec::new(),
-                    options: None,
-                    pin_uv_auth_param: None,
-                    pin_uv_auth_proto: None,
-                },
-                1000,
-            )
-            .unwrap();
+            let response = encode(user_handle).unwrap();
             let fields: BTreeMap<u32, Value> = serde_cbor_2::from_slice(&response).unwrap();
             assert_eq!(fields.get(&0x04), expected.as_ref());
+        }
+    }
+    fn encode(user_handle: Option<Vec<u8>>) -> Result<Vec<u8>, WebauthnCError> {
+        perform_auth_with_request(
+            &mut AssertionBackend(user_handle),
+            GetAssertionRequest {
+                rp_id: "example.com".to_owned(),
+                client_data_hash: vec![0; 32],
+                allow_list: Vec::new(),
+                options: None,
+                pin_uv_auth_param: None,
+                pin_uv_auth_proto: None,
+            },
+            1000,
+        )
+    }
+
+    #[test]
+    fn assertion_guard_validates_backend_user_handle() {
+        for len in [0, 65] {
+            assert!(matches!(
+                encode(Some(vec![0x45; len])),
+                Err(WebauthnCError::InvalidAssertion)
+            ));
+        }
+        for len in [1, 64] {
+            assert!(encode(Some(vec![0x45; len])).is_ok());
         }
     }
 }

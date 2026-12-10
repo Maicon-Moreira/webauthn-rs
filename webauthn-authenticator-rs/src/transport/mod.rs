@@ -77,11 +77,11 @@ pub trait Token: Sized + fmt::Debug + Sync + Send {
         U: UiCallback,
     {
         let cbor = cmd.cbor().map_err(|_| WebauthnCError::Cbor)?;
-        trace!(">>> {}", hex::encode(&cbor));
+        trace!(bytes = cbor.len(), "Sending CTAP command");
 
         let resp = self.transmit_raw(&cbor, ui).await?;
 
-        trace!("<<< {}", hex::encode(&resp));
+        trace!(bytes = resp.len(), "Received CTAP response");
         R::try_from(resp.as_slice()).map_err(|_| {
             //error!("error: {:?}", e);
             WebauthnCError::Cbor

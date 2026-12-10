@@ -215,7 +215,7 @@ impl Tunnel {
         };
 
         let len = crypter.decrypt(&mut v)?;
-        trace!("<<< {}", hex::encode(&v[..len]));
+        trace!(bytes = len, "Received caBLE post-handshake message");
 
         // If Chromium on Android uses caBLE v2.0 if the supports_linking field
         // is missing, or v2.1 if it is present (even if false)[0]. When using
@@ -232,7 +232,6 @@ impl Tunnel {
             serde_cbor_2::from_slice(&v[..len]).map_err(|_| WebauthnCError::Cbor)?;
 
         let frame = CablePostHandshake::try_from(v)?;
-        trace!(?frame);
 
         let info = frame.info;
 
@@ -303,7 +302,6 @@ impl Tunnel {
             info: info.to_owned(),
             linking_info: None,
         };
-        trace!("Post-handshake message: {:02x?}", &phm);
         let phm = serde_cbor_2::to_vec(&phm).map_err(|_| WebauthnCError::Cbor)?;
         crypter.use_new_construction();
 
@@ -337,9 +335,8 @@ impl Tunnel {
     }
 
     async fn send_raw(&mut self, cmd: &[u8]) -> Result<(), WebauthnCError> {
-        trace!(">>> {}", hex::encode(cmd));
+        trace!(bytes = cmd.len(), "Sending caBLE message");
         let encrypted = self.crypter.encrypt(cmd)?;
-        trace!(">!> {}", hex::encode(&encrypted));
         self.stream.send(Message::Binary(encrypted.into())).await?;
         Ok(())
     }
@@ -357,9 +354,8 @@ impl Tunnel {
             return Err(WebauthnCError::Unknown);
         };
 
-        trace!("<!< {}", hex::encode(&resp));
         let len = self.crypter.decrypt(&mut resp)?;
-        trace!("<<< {}", hex::encode(&resp[..len]));
+        trace!(bytes = len, "Received caBLE message");
         // TODO: protocol version
         Ok(Some(CableFrame::from_bytes(1, &resp[..len])))
     }
@@ -407,7 +403,7 @@ impl Token for Tunnel {
                 break resp.data;
             } else {
                 // TODO: handle these.
-                warn!("unhandled message type: {:?}", resp);
+                warn!("unhandled message type: {:?}", resp.message_type);
             }
         };
         self.close().await?;
@@ -491,6 +487,13 @@ mod test {
 
     use super::*;
 
+    use std::{
+        io,
+        sync::{Arc, Mutex},
+    };
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::tungstenite::protocol::Role;
+
     #[test]
     fn check_known_tunnel_server_domains() {
         assert_eq!(get_domain(0), Some(String::from("cable.ua5v.com")));
@@ -572,5 +575,98 @@ mod test {
 
         let frame = CablePostHandshake::try_from(v).unwrap();
         assert_eq!(expected, frame);
+    }
+
+    #[derive(Clone, Default)]
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+
+    impl io::Write for Capture {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn assertion_guard_omits_plaintext_from_tunnel_traces() {
+        let logs = Capture::default();
+        let writer = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(move || writer.clone())
+            .finish();
+        let dispatch = tracing::Dispatch::new(subscriber);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let handle = b"synthetic-user-handle";
+        tracing::dispatcher::with_default(&dispatch, || {
+            runtime.block_on(async {
+                let identity = crypto_glue::ecdh_p256::new_secret();
+                let public_key = identity.public_key();
+                let psk = [0; size_of::<Psk>()];
+                let (noise, request) =
+                    CableNoise::build_initiator(Some(identity), psk, None).unwrap();
+                let (responder, response) =
+                    CableNoise::build_responder(None, psk, Some(&public_key), &request).unwrap();
+                let initiator = noise.process_response(&response).unwrap();
+
+                let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                    .await
+                    .unwrap();
+                let addr = listener.local_addr().unwrap();
+                let (client, server) = tokio::join!(TcpStream::connect(addr), listener.accept());
+                let mut sender = Tunnel {
+                    stream: WebSocketStream::from_raw_socket(
+                        MaybeTlsStream::Plain(client.unwrap()),
+                        Role::Client,
+                        None,
+                    )
+                    .await,
+                    crypter: initiator,
+                    info: GetInfoResponse::default(),
+                };
+                let mut receiver = Tunnel {
+                    stream: WebSocketStream::from_raw_socket(
+                        MaybeTlsStream::Plain(server.unwrap().0),
+                        Role::Server,
+                        None,
+                    )
+                    .await,
+                    crypter: responder,
+                    info: GetInfoResponse::default(),
+                };
+                let data = [&b"\x00\xa1\x04\xa1\x62id\x55"[..], handle].concat();
+                let frame = || CableFrame {
+                    protocol_version: 1,
+                    message_type: CableFrameType::Ctap,
+                    data: data.clone(),
+                };
+                sender.send(frame()).await.unwrap();
+                assert_eq!(receiver.recv().await.unwrap(), Some(frame()));
+            })
+        });
+        let logs = logs.0.lock().unwrap();
+        let logs = String::from_utf8_lossy(&logs);
+        let hex_handle = hex::encode(handle);
+        let send_leaked = logs
+            .lines()
+            .any(|line| line.contains(">>>") && line.contains(&hex_handle));
+        let recv_leaked = logs
+            .lines()
+            .any(|line| line.contains("<<<") && line.contains(&hex_handle));
+        assert!(
+            !(send_leaked || recv_leaked),
+            "user handle in send: {send_leaked}, receive: {recv_leaked}"
+        );
+        assert!(!logs.contains(&hex_handle));
+        assert!(!logs.contains("synthetic-user-handle"));
+        assert!(logs.contains("Sending caBLE message"));
+        assert!(logs.contains("Received caBLE message"));
     }
 }
