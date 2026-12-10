@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_cbor_2::Value;
-use std::{collections::BTreeMap, str::FromStr};
+use std::{collections::BTreeMap, fmt, str::FromStr};
 use webauthn_rs_proto::{AllowCredentials, AuthenticatorTransport, PublicKeyCredentialDescriptor};
 
 use crate::ctap2::commands::{value_to_map, value_to_vec, value_to_vec_string};
@@ -29,6 +29,21 @@ impl CBORCommand for GetAssertionRequest {
     type Response = GetAssertionResponse;
 }
 
+/// User entity returned by `authenticatorGetAssertion`.
+///
+/// Reference: <https://fidoalliance.org/specs/fido-v2.1-ps-20210615/fido-client-to-authenticator-protocol-v2.1-ps-errata-20220621.html#authenticatorgetassertion-response-structure>
+#[derive(Deserialize, Serialize, Clone)]
+pub struct GetAssertionUser {
+    /// The opaque user handle. Account names are not retained.
+    pub id: Vec<u8>,
+}
+
+impl fmt::Debug for GetAssertionUser {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GetAssertionUser").finish_non_exhaustive()
+    }
+}
+
 /// `authenticatorGetAssertion` response type.
 ///
 /// Reference: <https://fidoalliance.org/specs/fido-v2.1-ps-20210615/fido-client-to-authenticator-protocol-v2.1-ps-errata-20220621.html#authenticatorgetassertion-response-structure>
@@ -39,7 +54,8 @@ pub struct GetAssertionResponse {
     pub credential: Option<PublicKeyCredentialDescriptor>,
     pub auth_data: Option<Vec<u8>>,
     pub signature: Option<Vec<u8>>,
-    // TODO: pub user: Option<User>,
+    /// The user entity, if returned by the authenticator.
+    pub user: Option<GetAssertionUser>,
     pub number_of_credentials: Option<u32>,
     pub user_selected: Option<bool>,
     pub large_blob_key: Option<Vec<u8>>,
@@ -174,6 +190,7 @@ impl From<GetAssertionResponse> for BTreeMap<u32, Value> {
             credential,
             auth_data,
             signature,
+            user,
             number_of_credentials,
             user_selected,
             large_blob_key,
@@ -205,6 +222,15 @@ impl From<GetAssertionResponse> for BTreeMap<u32, Value> {
         }
         if let Some(signature) = signature {
             keys.insert(0x03, Value::Bytes(signature));
+        }
+        if let Some(user) = user {
+            keys.insert(
+                0x04,
+                Value::Map(BTreeMap::from([(
+                    Value::Text("id".to_string()),
+                    Value::Bytes(user.id),
+                )])),
+            );
         }
         if let Some(number_of_credentials) = number_of_credentials {
             keys.insert(0x05, Value::Integer(number_of_credentials.into()));
@@ -254,7 +280,13 @@ impl TryFrom<BTreeMap<u32, Value>> for GetAssertionResponse {
             }),
             auth_data: raw.remove(&0x02).and_then(|v| value_to_vec_u8(v, "0x02")),
             signature: raw.remove(&0x03).and_then(|v| value_to_vec_u8(v, "0x03")),
-            // TODO: user: None, (0x04)
+            user: raw.remove(&0x04).and_then(|v| {
+                let mut user = value_to_map(v, "0x04")?;
+                let id = user
+                    .remove(&Value::Text("id".to_string()))
+                    .and_then(|v| value_to_vec_u8(v, "0x04.id"))?;
+                Some(GetAssertionUser { id })
+            }),
             number_of_credentials: raw.remove(&0x05).and_then(|v| value_to_u32(&v, "0x05")),
             user_selected: raw.remove(&0x06).and_then(|v| value_to_bool(&v, "0x06")),
             large_blob_key: raw.remove(&0x07).and_then(|v| value_to_vec_u8(v, "0x07")),
@@ -267,5 +299,18 @@ crate::deserialize_cbor!(GetAssertionResponse);
 
 #[cfg(test)]
 mod tests {
-    // TODO
+    use super::{super::CBORResponse, *};
+
+    #[test]
+    fn decodes_assertion_user() {
+        // {4: {"id": h'00ff80'}}
+        let cbor = b"\xa1\x04\xa1\x62id\x43\x00\xff\x80";
+        let response = <GetAssertionResponse as CBORResponse>::try_from(cbor).unwrap();
+        let fields: BTreeMap<u32, Value> = response.into();
+        let user = Value::Map(BTreeMap::from([(
+            Value::Text("id".to_string()),
+            Value::Bytes(vec![0x00, 0xff, 0x80]),
+        )]));
+        assert_eq!(fields.get(&0x04), Some(&user));
+    }
 }
