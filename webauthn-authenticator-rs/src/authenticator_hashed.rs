@@ -130,9 +130,7 @@ impl<T: AuthenticatorBackendHashedClientData> AuthenticatorBackend for T {
 /// Returns a [MakeCredentialResponse] as `Vec<u8>` on success. The message may
 /// not be identical to what the authenticator actually returned, as it is
 /// subject to deserialisation and conversion to and from another structure used
-/// by [AuthenticatorBackend]. A user handle, if present, is encoded as the CTAP
-/// user entity's `id`. A handle outside the range of 1–64 bytes returns
-/// [WebauthnCError::InvalidAssertion].
+/// by [AuthenticatorBackend].
 pub fn perform_register_with_request(
     backend: &mut impl AuthenticatorBackendHashedClientData,
     request: MakeCredentialRequest,
@@ -177,7 +175,9 @@ pub fn perform_register_with_request(
 /// Returns a [GetAssertionResponse] as `Vec<u8>` on success. The message may
 /// not be identical to what the authenticator actually returned, as it is
 /// subject to deserialisation and conversion to and from another structure used
-/// by [AuthenticatorBackend].
+/// by [AuthenticatorBackend]. A user handle, if present, is encoded as the CTAP
+/// user entity's `id`. A handle outside the range of 1–64 bytes returns
+/// [WebauthnCError::InvalidAssertion].
 pub fn perform_auth_with_request(
     backend: &mut impl AuthenticatorBackendHashedClientData,
     request: GetAssertionRequest,
